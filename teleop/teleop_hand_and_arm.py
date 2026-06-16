@@ -18,6 +18,7 @@ from teleop.robot_control.robot_arm import G1_29_ArmController, G1_23_ArmControl
 from teleop.robot_control.robot_arm_ik import G1_29_ArmIK, G1_23_ArmIK, H1_2_ArmIK, H1_ArmIK, H2_ArmIK
 from teleimager.image_client import ImageClient
 from teleop.utils.episode_writer import EpisodeWriter
+from teleop.utils.lerobot_converter import SubprocessConvertManager
 from teleop.utils.ipc import IPC_Server
 from teleop.utils.motion_switcher import MotionSwitcher, LocoClientWrapper
 from sshkeyboard import listen_keyboard, stop_listening
@@ -82,6 +83,7 @@ if __name__ == '__main__':
     parser.add_argument('--network-interface', type=str, default=None, help='Network interface for dds communication, e.g., eth0, wlan0. If None, use default interface.')
     # mode flags
     parser.add_argument('--motion', action = 'store_true', help = 'Enable motion control mode')
+    parser.add_argument('--right-arm-only', action='store_true', help='Drive only the right arm + right gripper; freeze the left arm in place (for right-hand-only robots). G1_29 only.')
     parser.add_argument('--headless', action='store_true', help='Enable headless mode (no display)')
     parser.add_argument('--sim', action = 'store_true', help = 'Enable isaac simulation mode')
     parser.add_argument('--ipc', action = 'store_true', help = 'Enable IPC server to handle input; otherwise enable sshkeyboard')
@@ -93,6 +95,10 @@ if __name__ == '__main__':
     parser.add_argument('--task-goal', type = str, default = 'pick up cube.', help = 'task goal for recording at json file')
     parser.add_argument('--task-desc', type = str, default = 'task description', help = 'task description for recording at json file')
     parser.add_argument('--task-steps', type = str, default = 'step1: do this; step2: do that;', help = 'task steps for recording at json file')
+    parser.add_argument('--lerobot', action = 'store_true', help = 'After each episode is saved, auto-convert it to LeRobot format (runs in a separate env via subprocess)')
+    parser.add_argument('--lerobot-python', type = str, default = '/home/techshare/miniconda3/bin/python', help = 'Python interpreter (separate env) that has lerobot installed, used for conversion')
+    parser.add_argument('--lerobot-repo-id', type = str, default = None, help = 'LeRobot repo id (default: unitree/<task-name>)')
+    parser.add_argument('--lerobot-root', type = str, default = None, help = 'LeRobot dataset output dir (default: <task-dir>/<task-name>_lerobot)')
 
     args = parser.parse_args()
     logger_mp.debug(f"args: {args}")
@@ -146,7 +152,7 @@ if __name__ == '__main__':
         # arm
         if args.arm == "G1_29":
             arm_ik = G1_29_ArmIK()
-            arm_ctrl = G1_29_ArmController(motion_mode=args.motion, simulation_mode=args.sim)
+            arm_ctrl = G1_29_ArmController(motion_mode=args.motion, simulation_mode=args.sim, freeze_left_arm=args.right_arm_only)
         elif args.arm == "G1_23":
             arm_ik = G1_23_ArmIK()
             arm_ctrl = G1_23_ArmController(motion_mode=args.motion, simulation_mode=args.sim)
@@ -239,8 +245,19 @@ if __name__ == '__main__':
                                      task_goal = args.task_goal,
                                      task_desc = args.task_desc,
                                      task_steps = args.task_steps,
-                                     frequency = args.frequency, 
+                                     frequency = args.frequency,
                                      rerun_log = not args.headless)
+            lerobot_converter = None
+            if args.lerobot:
+                _task_dir = os.path.join(args.task_dir, args.task_name)
+                lerobot_converter = SubprocessConvertManager(
+                    lerobot_python = args.lerobot_python,
+                    repo_id = args.lerobot_repo_id or f"unitree/{args.task_name}",
+                    root = args.lerobot_root or (_task_dir.rstrip('/') + "_lerobot"),
+                    arm = args.arm, ee = args.ee, frequency = args.frequency,
+                    head_binocular = camera_config['head_camera']['binocular'],
+                    left_wrist = camera_config['left_wrist_camera']['enable_zmq'],
+                    right_wrist = camera_config['right_wrist_camera']['enable_zmq'])
 
         logger_mp.info("----------------------------------------------------------------")
         logger_mp.info("🟢  Press [r] to start syncing the robot with your movements.")
@@ -291,7 +308,11 @@ if __name__ == '__main__':
                         logger_mp.error("Failed to create episode. Recording not started.")
                 else:
                     RECORD_RUNNING = False
+                    saved_episode_dir = recorder.episode_dir
                     recorder.save_episode()
+                    if lerobot_converter is not None:
+                        # convert once data.json is fully flushed (recorder.is_ready)
+                        lerobot_converter.enqueue(saved_episode_dir, recorder.is_ready)
                     if args.sim:
                         publish_reset_category(1, reset_pose_publisher)
 
@@ -314,7 +335,12 @@ if __name__ == '__main__':
                     right_gripper_value.value = tele_data.right_hand_pinchValue
             else:
                 pass
-            
+
+            # right-hand-only: never command the (absent) left gripper
+            if args.right_arm_only and args.ee == "dex1":
+                with left_gripper_value.get_lock():
+                    left_gripper_value.value = 0.0
+
             # high level control
             if args.input_mode == "controller" and args.motion:
                 # quit teleoperate
@@ -537,5 +563,12 @@ if __name__ == '__main__':
                 recorder.close()
         except Exception as e:
             logger_mp.error(f"Failed to close recorder: {e}")
+
+        try:
+            if args.record and args.lerobot and lerobot_converter is not None:
+                logger_mp.info("==> Waiting for LeRobot conversion to finish...")
+                lerobot_converter.close()
+        except Exception as e:
+            logger_mp.error(f"Failed to close LeRobot converter: {e}")
         logger_mp.info("✅ Finally, exiting program.")
         exit(0)

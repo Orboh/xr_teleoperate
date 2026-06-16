@@ -65,12 +65,16 @@ class DataBuffer:
             self.data = data
 
 class G1_29_ArmController:
-    def __init__(self, motion_mode = False, simulation_mode = False):
+    def __init__(self, motion_mode = False, simulation_mode = False, freeze_left_arm = False):
         logger_mp.info("Initialize G1_29_ArmController...")
         self.q_target = np.zeros(14)
         self.tauff_target = np.zeros(14)
         self.motion_mode = motion_mode
         self.simulation_mode = simulation_mode
+        # When True, the left arm (sol_q[0:7]) is held at its startup pose and never
+        # follows the operator -- for right-hand-only robots. See _ctrl_motor_state.
+        self.freeze_left_arm = freeze_left_arm
+        self._frozen_left_arm_q = None
         self.kp_high = 300.0
         self.kd_high = 3.0
         self.kp_low = 80.0
@@ -112,6 +116,10 @@ class G1_29_ArmController:
         self.msg.mode_machine = self.get_mode_machine()
 
         self.all_motor_q = self.get_current_motor_q()
+        # Latch the left arm's startup pose so it can be held fixed when freeze_left_arm is set.
+        if self.freeze_left_arm:
+            self._frozen_left_arm_q = self.get_current_dual_arm_q()[0:7].copy()
+            logger_mp.info("[G1_29_ArmController] freeze_left_arm enabled; left arm held at startup pose.")
         logger_mp.debug(f"Current all body motor state q:\n{self.all_motor_q} \n")
         logger_mp.debug(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
         logger_mp.info("Lock all joints except two arms...")
@@ -178,10 +186,17 @@ class G1_29_ArmController:
             else:
                 cliped_arm_q_target = self.clip_arm_q_target(arm_q_target, velocity_limit = self.arm_velocity_limit)
 
+            # Hold the left arm at its latched startup pose (right-hand-only mode), and drop
+            # its feedforward torque so a moving left hand cannot jiggle it via tauff.
+            if self.freeze_left_arm and self._frozen_left_arm_q is not None:
+                cliped_arm_q_target[0:7] = self._frozen_left_arm_q
+                arm_tauff_target = np.array(arm_tauff_target, copy=True)
+                arm_tauff_target[0:7] = 0.0
+
             for idx, id in enumerate(G1_29_JointArmIndex):
                 self.msg.motor_cmd[id].q = cliped_arm_q_target[idx]
                 self.msg.motor_cmd[id].dq = 0
-                self.msg.motor_cmd[id].tau = arm_tauff_target[idx]   
+                self.msg.motor_cmd[id].tau = arm_tauff_target[idx]
 
             self.msg.crc = self.crc.Crc(self.msg)
             self.lowcmd_publisher.Write(self.msg)
@@ -225,12 +240,19 @@ class G1_29_ArmController:
         max_attempts = 100
         current_attempts = 0
         with self.ctrl_lock:
-            self.q_target = np.zeros(14)
+            # In right-hand-only mode, keep the left arm at its latched pose and only send
+            # the right arm home; otherwise send both arms home.
+            if self.freeze_left_arm and self._frozen_left_arm_q is not None:
+                self.q_target = np.concatenate([self._frozen_left_arm_q, np.zeros(7)])
+            else:
+                self.q_target = np.zeros(14)
             # self.tauff_target = np.zeros(14)
         tolerance = 0.05  # Tolerance threshold for joint angles to determine "close to zero", can be adjusted based on your motor's precision requirements
         while current_attempts < max_attempts:
             current_q = self.get_current_dual_arm_q()
-            if np.all(np.abs(current_q) < tolerance):
+            # Only require the right arm to reach home when the left arm is frozen.
+            check_q = current_q[7:14] if (self.freeze_left_arm and self._frozen_left_arm_q is not None) else current_q
+            if np.all(np.abs(check_q) < tolerance):
                 if self.motion_mode:
                     for weight in np.linspace(1, 0, num=101):
                         self.msg.motor_cmd[G1_29_JointIndex.kNotUsedJoint0].q = weight;

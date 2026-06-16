@@ -297,13 +297,26 @@ class Dex1_1_Gripper_Controller:
         logger_mp.info("Initialize Dex1_1_Gripper_Controller OK!")
 
     def _subscribe_gripper_state(self):
+        # One reader thread per side, each doing a blocking Read() (no timeout) on its own
+        # subscriber -- the same idiom the arm controller uses (robot_arm.py _subscribe_motor_state):
+        #   - a present side updates its state at the full publish rate (responsive gripper);
+        #   - a missing side (e.g. a right-hand-only robot) blocks forever in its own thread
+        #     (harmless, no busy-spin, no "[Reader] take sample error" spam);
+        #   - a transient publish gap just pauses that side and resumes -- never disabled.
+        # The first sample from any present side sets gripper_sub_ready to release init.
+        threading.Thread(target=self._read_gripper_side,
+                         args=(self.LeftGripperState_subscriber, self.left_gripper_state_value),
+                         daemon=True).start()
+        threading.Thread(target=self._read_gripper_side,
+                         args=(self.RightGripperState_subscriber, self.right_gripper_state_value),
+                         daemon=True).start()
+
+    def _read_gripper_side(self, subscriber, state_value):
         while True:
-            left_gripper_msg  = self.LeftGripperState_subscriber.Read()
-            right_gripper_msg  = self.RightGripperState_subscriber.Read()
-            self.gripper_sub_ready = True
-            if left_gripper_msg is not None and right_gripper_msg is not None:
-                self.left_gripper_state_value.value = left_gripper_msg.states[0].q
-                self.right_gripper_state_value.value = right_gripper_msg.states[0].q
+            msg = subscriber.Read()  # blocking; returns at publish rate, blocks forever if the side is absent
+            if msg is not None:
+                state_value.value = msg.states[0].q
+                self.gripper_sub_ready = True
             time.sleep(0.002)
     
     def ctrl_dual_gripper(self, dual_gripper_action):

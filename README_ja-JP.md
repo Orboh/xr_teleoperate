@@ -240,6 +240,13 @@ Uplink task running. id:dbb8537d-a58c-4c57-b49d-cbb91bd25b90
 
 > **注1**: 記録データはデフォルトで`xr_teleoperate/teleop/utils/data`に保存。unitree_IL_lerobotで使用方法を確認。
 > **注2**: データ記録時はディスク容量に注意してください。
+> **注3 (LeRobot自動変換)**: `--record` に加えて `--lerobot` を付けると、`s` でエピソードを保存するたびに
+> 自動で LeRobot 形式へ変換し `<task-dir>/<task-name>_lerobot/` に追記します。変換は別env(lerobot導入済み)の
+> Python をバックグラウンドsubprocessで呼ぶため、teleop 環境(tv)に lerobot を入れる必要はありません。
+> 変換用 Python は `--lerobot-python`（既定 `/home/techshare/miniconda3/bin/python`）で指定。
+> 現状のロボット構成プリセットは `G1_29 + dex1`（state/action 16次元）。
+> 既存エピソードを後からまとめて変換する場合:
+> `<lerobot_python> teleop/utils/lerobot_converter.py --raw-dir "teleop/utils/data/<task-name>"`
 
 ## 2.3 🔚 終了
 
